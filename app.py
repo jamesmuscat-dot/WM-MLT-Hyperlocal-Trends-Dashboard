@@ -1143,6 +1143,10 @@ def strength_chip_style(strength):
 
 SEARCH_VALIDATED_MIN = 200
 SEARCH_WEAK_MIN = 30
+# trend_search_status.csv was built from the in-venue extract on this day.
+SEARCH_AS_OF = "9 Nov 2026"
+# Last public pass over creator follower counts.
+FOLLOWER_AS_OF = "10 Dec 2026"
 
 # Used when the live GitHub trends file is still the old format without a
 # Search Keywords column. The spreadsheet remains the source of truth when
@@ -1254,17 +1258,17 @@ def search_chip_copy(status: str) -> tuple[str, str, str]:
         value = "Customers search this"
         tip = (
             f"At least {SEARCH_VALIDATED_MIN:,} matching searches in the Wolt Market app "
-            "in the last 90 days."
+            f"in the 90 days to {SEARCH_AS_OF}."
         )
     elif s == "weak signal":
         value = "Only some searches"
         tip = (
-            f"{SEARCH_WEAK_MIN}–{SEARCH_VALIDATED_MIN - 1} matching searches in the last "
-            "90 days. People look for it, but it is not a habit yet."
+            f"{SEARCH_WEAK_MIN}–{SEARCH_VALIDATED_MIN - 1} matching searches in the 90 days "
+            f"to {SEARCH_AS_OF}. People look for it, but it is not a habit yet."
         )
     elif s == "not in search":
         value = "Not a search habit"
-        tip = f"Fewer than {SEARCH_WEAK_MIN} matching searches in the last 90 days."
+        tip = f"Fewer than {SEARCH_WEAK_MIN} matching searches in the 90 days to {SEARCH_AS_OF}."
     else:
         value = "No search data yet"
         tip = "No in-app search extract is attached to this trend yet."
@@ -1301,6 +1305,7 @@ def ranging_coverage(sku_count: int, search_status: str) -> dict:
         if validated:
             return {
                 "label": "Ranging gap",
+                "count": n,
                 "why": (
                     "Customers already search this, and there are no matching listed SKUs. "
                     "Good looks like a small set they can choose from — typically 8–15 similar "
@@ -1309,6 +1314,7 @@ def ranging_coverage(sku_count: int, search_status: str) -> dict:
             }
         return {
             "label": "No listed SKUs",
+            "count": n,
             "why": (
                 "Nothing listed that matches this theme yet. Search is still thin, so treat this "
                 "as a watchlist rather than a must-range. If demand later validates, good still "
@@ -1320,6 +1326,7 @@ def ranging_coverage(sku_count: int, search_status: str) -> dict:
         if validated:
             return {
                 "label": "Thin range",
+                "count": n,
                 "why": (
                     f"{n} matching listed {unit} is a token listing, not a set. "
                     "Customers already search this in the app, so they need a choice of named "
@@ -1329,6 +1336,7 @@ def ranging_coverage(sku_count: int, search_status: str) -> dict:
             }
         return {
             "label": "Token listing",
+            "count": n,
             "why": (
                 f"{n} matching listed {unit}. Demand is not validated yet, so a short listing "
                 "can be enough for now. If search later validates, grow it into a set "
@@ -1338,6 +1346,7 @@ def ranging_coverage(sku_count: int, search_status: str) -> dict:
     if n < 8:
         return {
             "label": "Building",
+            "count": n,
             "why": (
                 f"{n} similar listed SKUs is a start — more than a token, not yet a full set. "
                 "Good looks like a customer can choose: about 8–15 matching SKUs in other "
@@ -1347,12 +1356,141 @@ def ranging_coverage(sku_count: int, search_status: str) -> dict:
         }
     return {
         "label": "Covered as a set",
+        "count": n,
         "why": (
             f"{n} similar listed SKUs is a set a customer can choose from, in line with other "
             "Wolt Market countries on a live theme. Still sense-check the names: good is the "
             "right products for this theme (named local producers), not only national supermarket lines."
         ),
     }
+
+
+_PLACEHOLDER_PRODUCER_BITS = ("pantry", "first store", "producers")
+_ACTION_THEME_RULES = (
+    (["coffee", "espresso", "roast", "kava", "kahvi", "cafea"], {"coffee roastery"}),
+    (["beer", "ipa", "brew", "pivo", "ale", "lager", "sör"], {"brewery"}),
+    (["wine", "winery", "vino"], {"winery"}),
+    (["gin", "whisky", "whiskey", "pálinka", "palinka", "distill", "brandy"], {"distillery"}),
+    (["bread", "sourdough", "bakery", "loaf"], {"bakery"}),
+    (["fish", "sardine", "anchovy", "caviar", "seafood", "tinned"], {"seafood producers"}),
+    (["halloumi", "cheese", "yogurt", "labane", "kefir"], {"delicatessen"}),
+)
+
+
+def _is_placeholder_producer(name: str) -> bool:
+    n = str(name).lower()
+    return any(bit in n for bit in _PLACEHOLDER_PRODUCER_BITS)
+
+
+def suggest_action_producer(trend_row, producers: pd.DataFrame):
+    """Named maker in this country whose site a CM can open for a short shelf.
+
+    A category match, or two trend keywords on the producer, is required.
+    Placeholder rows and makers with no public page are skipped.
+    """
+    if producers is None or producers.empty or "Producer" not in producers.columns:
+        return None
+    country = str(trend_row.get("Country", "")).strip()
+    pool = producers
+    if country and "Country" in producers.columns:
+        pool = producers[producers["Country"].astype(str) == country]
+    if pool.empty:
+        return None
+    hay = " ".join(
+        [
+            str(trend_row.get("Trend", "")),
+            str(trend_row.get("Search Keywords", "")),
+            str(trend_row.get("Description", "")),
+        ]
+    ).lower()
+    wanted = set()
+    for needles, categories in _ACTION_THEME_RULES:
+        if any(_theme_has_needle(hay, needle) for needle in needles):
+            wanted |= categories
+    keywords = [kw for kw in parse_search_keywords(trend_row) if len(kw) >= 4]
+    best = None
+    best_score = 0
+    for _, row in pool.iterrows():
+        name = str(row.get("Producer", "")).strip()
+        if not name or _is_placeholder_producer(name):
+            continue
+        url = to_http_url(row.get("Website / IG"))
+        if not url:
+            continue
+        blob = " ".join(
+            [
+                name,
+                str(row.get("Category", "")),
+                str(row.get("Key Products/Specialties", "")),
+                str(row.get("Selection Rationale", "")),
+            ]
+        ).lower()
+        score = 0
+        if str(row.get("Category", "")).strip().lower() in wanted:
+            score += 6
+        for keyword in keywords:
+            if _theme_has_needle(blob, keyword):
+                score += 3
+        if name.lower() in hay:
+            score += 4
+        host = url.lower()
+        if any(bit in host for bit in ("wolt.com", "yellow.com", "guideme", "tripadvisor.com", "facebook.com", "instagram.com")):
+            score -= 2
+        if score > best_score:
+            best_score = score
+            best = {
+                "name": name,
+                "url": url,
+                "city": str(row.get("City", "")).strip(),
+            }
+    if best is None or best_score < 6:
+        return None
+    return best
+
+
+def _producer_anchor(producer: dict) -> str:
+    name = html.escape(producer["name"])
+    url = html.escape(producer["url"], quote=True)
+    return (
+        f'<a href="{url}" target="_blank" rel="noopener noreferrer" '
+        f'style="color:#0f3310;font-weight:800;text-decoration:underline;">{name}</a>'
+    )
+
+
+def good_looks_like_line(coverage: dict) -> str:
+    label = str(coverage.get("label", ""))
+    n = int(coverage.get("count") or 0)
+    if label == "Covered as a set":
+        return f"A set of about 8–15 similar SKUs. {n} are already listed."
+    if label == "Building":
+        return f"A set of about 8–15 similar SKUs. {n} are listed, so this is not a set yet."
+    if label in {"Thin range", "Token listing"}:
+        return "A set of about 8–15 similar SKUs a customer can choose from, not one or two lines."
+    if label == "Ranging gap":
+        return "A set of about 8–15 similar SKUs. Nothing matching is listed."
+    return "A set of about 8–15 similar SKUs, once customers are searching for it."
+
+
+def action_to_take_html(coverage: dict, producer) -> str:
+    """Empty when the shelf is already a set. Otherwise one line, with the maker's site in it."""
+    label = str(coverage.get("label", ""))
+    if label == "Covered as a set":
+        return ""
+    who = _producer_anchor(producer) if producer else "a named local maker"
+    if label == "Ranging gap":
+        return f"Ask {who} for that set."
+    if label == "Thin range":
+        return f"Ask {who} to widen this toward 8–15 SKUs."
+    if label == "Building":
+        return f"Ask {who} for the extra lines that turn this into a set."
+    if label == "Token listing":
+        return f"Keep the short list until search grows. {who} is who to call if it does."
+    return f"Leave it until search picks up. {who} is who to call if it does."
+
+
+def date_search_message(message: str) -> str:
+    text = str(message or "")
+    return text.replace("in the last 90 days", f"in the 90 days to {SEARCH_AS_OF}")
 
 
 def validate_trend_against_search(trend_row, search_df: pd.DataFrame) -> dict:
@@ -1414,19 +1552,19 @@ def validate_trend_against_search(trend_row, search_df: pd.DataFrame) -> dict:
         status = "Validated"
         message = (
             f"Customers are searching this in the Wolt Market app — "
-            f"{total:,} matching searches in the last 90 days."
+            f"{total:,} matching searches in the 90 days to {SEARCH_AS_OF}."
         )
     elif total >= SEARCH_WEAK_MIN:
         status = "Weak signal"
         message = (
             f"Some app search, but not a habit yet — "
-            f"{total:,} matching searches in the last 90 days."
+            f"{total:,} matching searches in the 90 days to {SEARCH_AS_OF}."
         )
     elif total > 0:
         status = "Not in search"
         message = (
             f"Not a current search habit — only {total:,} matching searches "
-            "in the last 90 days."
+            f"in the 90 days to {SEARCH_AS_OF}."
         )
     else:
         status = "Not in search"
@@ -3155,7 +3293,6 @@ def render_listed_products(
     else:
         label = f"{total} similar listed SKUs"
     with st.expander(label, expanded=False, key=widget_key):
-        st.caption(coverage["why"])
         st.caption(
             "Hyperlocal and niche listed SKUs only. Lavazza, Nescafé and other "
             "international or national factory brands are not counted."
@@ -3201,6 +3338,8 @@ def render_trend_card(
     validation=None,
     search_message="",
     coverage=None,
+    good_line="",
+    action_html="",
 ):
     image_html = """
         <div style="
@@ -3258,6 +3397,20 @@ def render_trend_card(
                 {html.escape(display_value(search_message))}
             </div>
         """
+    decision_html = ""
+    if good_line:
+        action_row = ""
+        if action_html:
+            action_row = (
+                '<div style="margin-top:4px;"><span style="font-weight:800;">What to do.</span> '
+                f"{action_html}</div>"
+            )
+        decision_html = f"""
+            <div style="margin-top:10px; font-size:14px; line-height:1.45; color:#0f3310;">
+                <div><span style="font-weight:800;">What good looks like.</span> {html.escape(good_line)}</div>
+                {action_row}
+            </div>
+        """
     return f"""
     <!-- trend-chips-v2 -->
     <div style="
@@ -3299,6 +3452,7 @@ def render_trend_card(
                 {html.escape(display_value(description))}
             </div>
             {search_html}
+            {decision_html}
         </div>
     </div>
     """
@@ -4922,7 +5076,7 @@ with tab_trends:
     st.title("Trend Intelligence")
     st.caption(
         f"Creator signals across {MARKET_NAME}, checked against what customers "
-        "actually type in the Wolt Market app (last 90 days)."
+        f"typed in the Wolt Market app in the 90 days to {SEARCH_AS_OF}."
     )
     catchment = (
         selected_neighbourhood if selected_neighbourhood != "All"
@@ -5011,16 +5165,15 @@ with tab_trends:
         with strength_col2:
             st.markdown(clean_html(top_metric_card("Emerging Trends", emerging_count, f"Key {MARKET_NAME} themes identified", icon=ICON_LIGHTBULB, icon_bg="#d1f694", icon_color="#0f3310", card_bg="#ffffff")), unsafe_allow_html=True)
         with strength_col3:
-            st.markdown(clean_html(top_metric_card("Searched in the app", search_metric_value, "Trends with 200+ matching searches in 90 days", icon=ICON_SEARCH, icon_bg="#d1f694", icon_color="#0f3310", card_bg="#ffffff")), unsafe_allow_html=True)
+            st.markdown(clean_html(top_metric_card("Searched in the app", search_metric_value, f"200+ searches, snapshot {SEARCH_AS_OF}", icon=ICON_SEARCH, icon_bg="#d1f694", icon_color="#0f3310", card_bg="#ffffff")), unsafe_allow_html=True)
 
         st.markdown(f"<div style='height:{SECTION_GAP}px;'></div>", unsafe_allow_html=True)
 
         # ---- 2) Top 5 Trends (full width, one card per row) ----
         st.markdown(f"### Top 5 {MARKET_NAME} Trends")
         st.caption(
-            "Each card has three chips, and each chip names what it is measuring: "
-            "creators and press, searches in the Wolt app, and what is already listed. "
-            "Open a card’s dropdown for the product names."
+            "Each card says what good looks like. When the shelf is short, it also says what to do "
+            "and links the maker’s site. Open the dropdown only for the product names."
         )
         for i, (_, row) in enumerate(trends_to_show.iterrows()):
             rank_raw = pd.to_numeric(row.get("Rank", 0), errors="coerce")
@@ -5032,6 +5185,9 @@ with tab_trends:
             validation = trend_validations[i] if i < len(trend_validations) else {}
             hits, total, sku_meta = matching_listed_products(row, assortment_df)
             coverage = ranging_coverage(total, validation.get("status", ""))
+            producer = suggest_action_producer(row, df)
+            good_line = good_looks_like_line(coverage)
+            action_html = action_to_take_html(coverage, producer)
 
             st.markdown(
                 clean_html(
@@ -5042,8 +5198,10 @@ with tab_trends:
                         description=description,
                         image_path=image_path,
                         validation=validation.get("status", ""),
-                        search_message=validation.get("message", ""),
+                        search_message=date_search_message(validation.get("message", "")),
                         coverage=coverage,
+                        good_line=good_line,
+                        action_html=action_html,
                     )
                 ),
                 unsafe_allow_html=True,
@@ -5082,7 +5240,7 @@ with tab_trends:
         # ---- 4) Top Creators table (full width) ----
         st.markdown(f"### Top Creators – {selected_market}  \n**{creator_count} creators**")
         st.caption(
-            "Follower counts are public snapshots on the listed platform "
+            f"Follower counts are public snapshots checked {FOLLOWER_AS_OF} "
             "(YouTube subscribers or Instagram/Facebook followers). "
             "N/A means no public count was found — we do not estimate."
         )
