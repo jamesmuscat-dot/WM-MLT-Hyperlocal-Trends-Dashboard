@@ -4,6 +4,7 @@ import math
 import re
 import unicodedata
 from datetime import date
+from urllib.parse import quote
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Optional
@@ -720,7 +721,7 @@ def producer_table_column_config(df: pd.DataFrame) -> dict:
             help=(
                 "Other Wolt Market catchments this same producer already appears in. "
                 "The main Neighbourhood column is the primary pin; these are extra stores "
-                "that can range the same maker without listing them twice."
+                "that can range the same vendor without listing them twice."
             ),
         )
     if "Google Rating" in df.columns:
@@ -1383,10 +1384,10 @@ def _is_placeholder_producer(name: str) -> bool:
 
 
 def suggest_action_producer(trend_row, producers: pd.DataFrame):
-    """Named maker in this country whose site a CM can open for a short shelf.
+    """Named vendor in this country whose site a CM can open for a short shelf.
 
-    A category match, or two trend keywords on the producer, is required.
-    Placeholder rows and makers with no public page are skipped.
+    A category match, or trend keywords on the vendor, is required.
+    Placeholder rows and vendors with no public page are skipped.
     """
     if producers is None or producers.empty or "Producer" not in producers.columns:
         return None
@@ -1436,11 +1437,15 @@ def suggest_action_producer(trend_row, producers: pd.DataFrame):
         host = url.lower()
         if any(bit in host for bit in ("wolt.com", "yellow.com", "guideme", "tripadvisor.com", "facebook.com", "instagram.com")):
             score -= 2
+        email = str(row.get("Email", "")).strip()
+        if not is_valid_email(email):
+            email = ""
         if score > best_score:
             best_score = score
             best = {
                 "name": name,
                 "url": url,
+                "email": email,
                 "city": str(row.get("City", "")).strip(),
             }
     if best is None or best_score < 6:
@@ -1473,35 +1478,145 @@ def good_looks_like_line(coverage: dict) -> str:
 
 def _action_who(producer, as_html: bool) -> str:
     if not producer:
-        return "a named local maker"
+        return "a named local vendor"
     if as_html:
         return _producer_anchor(producer)
     return f"{producer['name']} ({producer['url']})"
 
 
-def action_to_take_line(coverage: dict, producer, as_html: bool = False) -> str:
-    """Empty when the shelf is already a set. Otherwise one line, with the maker's site in it."""
+def outreach_theme(trend: str) -> str:
+    """Short range name for the email, taken from the trend title."""
+    text = re.split(r"\s+[&/]\s+|\s+[—–]\s+", str(trend or "").strip())[0]
+    words = text.split()
+    if words and words[-1].lower() in {"revolution", "trend", "movement"}:
+        words = words[:-1]
+    phrase = " ".join(words).strip(" .")
+    if not phrase:
+        return "this range"
+    return phrase.lower()
+
+
+def outreach_mode(coverage: dict) -> str:
+    """open when nothing is listed, expand when the shelf is short. Empty when no email is due."""
+    label = str(coverage.get("label", ""))
+    if label == "Ranging gap":
+        return "open"
+    if label in {"Thin range", "Building"}:
+        return "expand"
+    return ""
+
+
+def outreach_mailto(producer, theme: str, expand: bool) -> str:
+    """Draft in the CM's own mail app. Uses a published address only. Never invents one."""
+    name = str((producer or {}).get("name") or "").strip()
+    email = str((producer or {}).get("email") or "").strip()
+    if not is_valid_email(email):
+        email = ""
+    verb = "expand" if expand else "open"
+    subject = f"Wolt Market {MARKET_NAME} — {theme}"
+    greeting = f"Hello {name}," if name else "Hello,"
+    body = (
+        f"{greeting}\n\n"
+        f"We are the Wolt Market team in {MARKET_NAME}. "
+        f"We are looking to {verb} our range of {theme}.\n\n"
+        "If you can supply it, please reply with the products you already make.\n\n"
+        "Thank you"
+    )
+    query = f"subject={quote(subject)}&body={quote(body)}"
+    if email:
+        return f"mailto:{quote(email)}?{query}"
+    return f"mailto:?{query}"
+
+
+def _email_anchor(label: str, href: str) -> str:
+    return (
+        f'<a href="{html.escape(href, quote=True)}" '
+        'style="color:#0f3310;font-weight:800;text-decoration:underline;">'
+        f"{html.escape(label)}</a>"
+    )
+
+
+def outreach_vendor_choices(trend_row, producers: pd.DataFrame) -> list:
+    """Vendors a CM can email when the card could not name one. Theme matches come first."""
+    if producers is None or producers.empty or "Producer" not in producers.columns:
+        return []
+    country = str(trend_row.get("Country", "")).strip()
+    pool = producers
+    if country and "Country" in producers.columns:
+        pool = producers[producers["Country"].astype(str) == country]
+    if pool.empty:
+        return []
+    hay = " ".join(
+        [
+            str(trend_row.get("Trend", "")),
+            str(trend_row.get("Search Keywords", "")),
+            str(trend_row.get("Description", "")),
+        ]
+    ).lower()
+    wanted = set()
+    for needles, categories in _ACTION_THEME_RULES:
+        if any(_theme_has_needle(hay, needle) for needle in needles):
+            wanted |= categories
+    keywords = [kw for kw in parse_search_keywords(trend_row) if len(kw) >= 4]
+    seen = {}
+    for _, row in pool.iterrows():
+        name = str(row.get("Producer", "")).strip()
+        if not name or _is_placeholder_producer(name):
+            continue
+        url = to_http_url(row.get("Website / IG"))
+        email = str(row.get("Email", "")).strip()
+        if not is_valid_email(email):
+            email = ""
+        if not url and not email:
+            continue
+        blob = " ".join(
+            [
+                name,
+                str(row.get("Category", "")),
+                str(row.get("Key Products/Specialties", "")),
+                str(row.get("Selection Rationale", "")),
+            ]
+        ).lower()
+        score = 0
+        if str(row.get("Category", "")).strip().lower() in wanted:
+            score += 6
+        for keyword in keywords:
+            if _theme_has_needle(blob, keyword):
+                score += 3
+        if name.lower() in hay:
+            score += 4
+        record = {"name": name, "url": url, "email": email, "score": score}
+        prev = seen.get(name.lower())
+        if prev is None or score > prev["score"] or (score == prev["score"] and email and not prev["email"]):
+            seen[name.lower()] = record
+    matched = [r for r in seen.values() if r["score"] > 0]
+    matched.sort(key=lambda r: (-r["score"], r["name"].lower()))
+    return matched
+
+
+def action_to_take_line(coverage: dict, producer, as_html: bool = False, mailto_href: str = "") -> str:
+    """Empty when the shelf is already a set. Otherwise one line, with the vendor's site in it."""
     label = str(coverage.get("label", ""))
     if label == "Covered as a set":
         return ""
     who = _action_who(producer, as_html)
     if label == "Ranging gap":
-        return f"Ask {who} for that set."
-    if label == "Thin range":
-        return f"Ask {who} to widen this toward 8–15 SKUs."
-    if label == "Building":
-        return f"Ask {who} for the extra lines that turn this into a set."
-    if label == "Token listing":
-        return f"Keep the short list until search grows. {who} is who to call if it does."
-    return f"Leave it until search picks up. {who} is who to call if it does."
+        line = f"Ask {who} for that set."
+    elif label == "Thin range":
+        line = f"Ask {who} to widen this toward 8–15 SKUs."
+    elif label == "Building":
+        line = f"Ask {who} for the extra lines that turn this into a set."
+    elif label == "Token listing":
+        line = f"Keep the short list until search grows. {who} is who to call if it does."
+    else:
+        line = f"Leave it until search picks up. {who} is who to call if it does."
+    if as_html and mailto_href and producer:
+        line += " " + _email_anchor(f"Email {producer['name']}", mailto_href)
+    return line
 
 
-def action_to_take_html(coverage: dict, producer) -> str:
-    return action_to_take_line(coverage, producer, as_html=True)
-
-
-def action_to_take_text(coverage: dict, producer) -> str:
-    return action_to_take_line(coverage, producer, as_html=False)
+def action_to_take_html(coverage: dict, producer, mailto_href: str = "") -> str:
+    return action_to_take_line(coverage, producer, as_html=True, mailto_href=mailto_href)
 
 
 def date_search_message(message: str) -> str:
@@ -1730,173 +1845,6 @@ def render_creator_table_html(df: pd.DataFrame) -> str:
                     {''.join(rows)}
                 </tbody>
             </table>
-        </div>
-    </div>
-    """
-
-
-def build_trend_matching_prompt(briefs: list) -> str:
-    """Ready-to-paste prompt. Uses the same words as the trend cards."""
-    lines = [
-        "You are helping a Wolt Market category manager decide what to list from a catalogue they will upload.",
-        f"The market is {MARKET_NAME}.",
-        "",
-        "Use the scores below as given. Do not invent search counts, ratings, emails, or follower counts.",
-        "Creator and press coverage is separate from what customers typed in the Wolt Market app.",
-        f"Search is in-app search for the 90 days to {SEARCH_AS_OF}.",
-        "Listed counts are hyperlocal and niche SKUs only. National and international factory brands do not count, even if a keyword names one.",
-        "What good looks like is a set of about 8–15 similar SKUs a customer can choose from.",
-        "Figures inside a trend description are background only. Do not treat them as verified, and do not add new ones.",
-        "",
-        f"Current {MARKET_NAME} trends:",
-        "",
-    ]
-    if not briefs:
-        lines.append("No trends are loaded for this market.")
-        lines.append("")
-    for brief in briefs:
-        lines.append(f"{brief['rank']}. {brief['trend']}")
-        lines.append(f"Creators & press: {brief['creators']}")
-        lines.append(f"In the Wolt app: {brief['search']}")
-        lines.append(f"Listed range: {brief['listed']} ({brief['listed_n']} similar SKUs)")
-        if brief.get("keywords"):
-            lines.append(f"Match keywords: {brief['keywords']}")
-        lines.append(f"What good looks like: {brief['good']}")
-        lines.append(f"What to do: {brief.get('action') or 'Already a set. No outreach.'}")
-        description = str(brief.get("description") or "").strip()
-        if description and description not in {"N/A", "—", "-"}:
-            lines.append(f"Context: {description}")
-        lines.append("")
-    lines += [
-        "I will upload a candidate catalogue (CSV or Excel) in this same chat.",
-        "For each trend, in the same order:",
-        "1. If it says the shelf is already a set, answer No action, unless the catalogue has a named local maker that set is clearly missing. Do not recommend more supermarket brands.",
-        "2. If it names a maker to ask, list only the catalogue rows that belong in that set. Give the product name and the maker when the file has them, and one sentence on why they fit.",
-        "3. If it says leave it until search picks up, answer Leave it. Do not recommend ranging it now.",
-        "4. If nothing in the catalogue fits, answer Nothing in this catalogue.",
-        "Do not score every row from 0 to 100. Return one short block per trend that the category manager can act on and then move on.",
-    ]
-    return "\n".join(lines)
-
-
-def render_catalogue_header_and_steps(trends_df: pd.DataFrame) -> str:
-    step_icon_wrap = (
-        "display:flex; align-items:center; justify-content:center; width:44px; height:44px; "
-        "min-width:44px; border-radius:999px; background:#0f3310; color:white; flex-shrink:0;"
-    )
-
-    return f"""
-    <div>
-        <div style="display:flex; align-items:center; gap:8px;">
-            <div style="font-size:28px; font-weight:800; color:#0f3310;">Match Your Catalogue to These Trends</div>
-            <div style="color:#0f3310;">{ICON_LINK}</div>
-        </div>
-        <div style="font-size:14px; color:#0f3310; margin-top:4px; margin-bottom:16px;">
-            Paste this prompt, then upload your catalogue in the same chat. It already says what good looks like and what to do.
-        </div>
-
-        <div style="
-            background:#ffffff; border:1px solid #d6ba97; border-radius:16px;
-            box-shadow:0 8px 20px rgba(15, 51, 16, 0.06); padding:18px 22px; margin-bottom:16px;
-            display:flex; align-items:center; justify-content:space-between; gap:10px;
-        ">
-            <div style="display:flex; align-items:center; justify-content:center; gap:14px; flex:1; min-width:0;">
-                <div style="{step_icon_wrap}">{ICON_FILE_TEXT}</div>
-                <div style="min-width:0;">
-                    <div style="font-weight:700; color:#0f3310; font-size:14px;">1. Copy the prompt</div>
-                    <div style="font-size:12px; color:#0f3310; margin-top:2px;">It uses the same wording as the cards above.</div>
-                </div>
-            </div>
-            <div style="color:#d6ba97; font-size:20px; padding:0 6px;">→</div>
-            <div style="display:flex; align-items:center; justify-content:center; gap:14px; flex:1; min-width:0;">
-                <div style="{step_icon_wrap}">{ICON_CLIPBOARD_COPY}</div>
-                <div style="min-width:0;">
-                    <div style="font-weight:700; color:#0f3310; font-size:14px;">2. Paste into AI</div>
-                    <div style="font-size:12px; color:#0f3310; margin-top:2px;">Open Claude or ChatGPT and paste the prompt.</div>
-                </div>
-            </div>
-            <div style="color:#d6ba97; font-size:20px; padding:0 6px;">→</div>
-            <div style="display:flex; align-items:center; justify-content:center; gap:14px; flex:1; min-width:0;">
-                <div style="{step_icon_wrap}">{ICON_CLOUD_UPLOAD}</div>
-                <div style="min-width:0;">
-                    <div style="font-weight:700; color:#0f3310; font-size:14px;">3. Upload your catalogue</div>
-                    <div style="font-size:12px; color:#0f3310; margin-top:2px;">Upload the file in that same chat. No extra instructions.</div>
-                </div>
-            </div>
-        </div>
-
-        <div style="
-            background:#d1f694; border:1px solid #d6ba97; border-bottom:none;
-            border-radius:16px 16px 0 0; padding:14px 20px;
-            display:flex; align-items:center; gap:8px; font-weight:700; color:#0f3310; font-size:17px;
-        ">
-            <span style="color:#0f3310;">{ICON_SPARKLES}</span>
-            Prompt — copy and paste into Claude or ChatGPT
-        </div>
-    </div>
-    """
-
-
-def render_catalogue_footer() -> str:
-    def _assistant_icon_html(name: str, fallback_bg: str, fallback_letter: str, zoom: float = 1.0, origin: str = "center") -> str:
-        icon_uri = None
-        path = ASSISTANT_ICON_FILES.get(name)
-        if path:
-            icon_uri = image_path_to_data_uri(path)
-        if icon_uri:
-            return f"""
-                <div style="
-                    width:40px; height:40px; min-width:40px; border-radius:999px;
-                    background:#d1f694; display:flex; align-items:center; justify-content:center;
-                    flex-shrink:0; overflow:hidden;
-                ">
-                    <img src="{icon_uri}" alt="{html.escape(name)}" style="
-                        width:100%; height:100%; object-fit:cover; object-position:center;
-                        transform:scale({zoom}); transform-origin:{origin};
-                    ">
-                </div>
-            """
-        return f"""
-            <div style="
-                width:40px; height:40px; border-radius:999px; background:{fallback_bg};
-                color:white; display:flex; align-items:center; justify-content:center;
-                font-weight:700; font-size:16px; flex-shrink:0;
-            ">{fallback_letter}</div>
-        """
-
-    claude_icon_html = _assistant_icon_html("Claude", "#D97757", "C", zoom=1.0)
-    gpt_icon_html = _assistant_icon_html("ChatGPT", "#10A37F", "G", zoom=2.3, origin="50% 43%")
-
-    return f"""
-    <div>
-        <div style="background:#d1f694; border:1px solid #d6ba97; border-radius:16px; padding:16px 20px; text-align:center; margin-bottom:14px;">
-            <div style="font-weight:700; color:#0f3310; font-size:15px;">Ready to check your catalogue?</div>
-            <div style="font-size:13px; color:#0f3310; margin-top:2px;">Choose your preferred AI assistant to continue.</div>
-        </div>
-
-        <div style="display:flex; gap:14px;">
-            <a href="https://claude.ai/new" target="_blank" rel="noopener noreferrer" style="
-                flex:1; display:flex; align-items:center; gap:12px; text-decoration:none;
-                background:#ffffff; border:1px solid #d6ba97; border-radius:14px; padding:14px 16px;
-                box-shadow:0 6px 16px rgba(15, 51, 16, 0.06);
-            ">
-                {claude_icon_html}
-                <div style="min-width:0;">
-                    <div style="font-weight:700; color:#0f3310; font-size:14px;">Open in Claude</div>
-                    <div style="font-size:12px; color:#0f3310; margin-top:2px;">Paste the prompt and upload your catalogue</div>
-                </div>
-            </a>
-            <a href="https://chat.openai.com/" target="_blank" rel="noopener noreferrer" style="
-                flex:1; display:flex; align-items:center; gap:12px; text-decoration:none;
-                background:#ffffff; border:1px solid #d6ba97; border-radius:14px; padding:14px 16px;
-                box-shadow:0 6px 16px rgba(15, 51, 16, 0.06);
-            ">
-                {gpt_icon_html}
-                <div style="min-width:0;">
-                    <div style="font-weight:700; color:#0f3310; font-size:14px;">Open in ChatGPT</div>
-                    <div style="font-size:12px; color:#0f3310; margin-top:2px;">Paste the prompt and upload your catalogue</div>
-                </div>
-            </a>
         </div>
     </div>
     """
@@ -3708,7 +3656,7 @@ def is_retail_chain_name(name: str) -> bool:
     return any(rx.search(raw) or rx.search(folded) for rx in RETAIL_CHAIN_REGEXES)
 
 
-# Dining venues, markets and invented catchment composites — not dark-store makers.
+# Dining venues, markets and invented catchment composites — not dark-store vendors.
 RESTAURANT_NEEDLES = (
     "restaurant",
     "trattoria",
@@ -4511,7 +4459,7 @@ if selected_country_code:
 hide_retail_chains = st.sidebar.checkbox(
     "Producers only",
     value=True,
-    help="Keeps named local makers. Hides restaurants, cafés, markets, grocery chains, Wolt stores and generic catchment rows.",
+    help="Keeps named local vendors. Hides restaurants, cafés, markets, grocery chains, Wolt stores and generic catchment rows.",
 )
 supplier_mode = st.sidebar.selectbox(
     "WM supplier list",
@@ -4660,7 +4608,7 @@ with tab_range:
     if national_hidden:
         st.caption(
             f"{national_hidden} island-wide / national brands excluded. "
-            "This tab is catchment makers only."
+            "This tab is catchment vendors only."
         )
 
     if filtered_df.empty and selected_city_status == "Expansion":
@@ -4999,7 +4947,7 @@ with tab_range:
     st.caption(
         f"Showing {len(table_df)} of {len(scored_df)} producers "
         f"across {table_df['Neighbourhood'].nunique() if 'Neighbourhood' in table_df.columns and not table_df.empty else 0} neighbourhoods. "
-        "**Also ranged in** = other catchments that can stock this same maker "
+        "**Also ranged in** = other catchments that can stock this same vendor "
         "(the producer is not duplicated as a second row). "
         "Google rating/reviews are a public snapshot, not a live Maps feed."
         + extra_caption
@@ -5156,7 +5104,6 @@ with tab_trends:
                 trends_df["Image"] = ""
 
         trends_to_show = trends_df.head(5).copy() if not trends_df.empty else trends_df.copy()
-        prompt_briefs = []
         trend_validations = []
         for _, row in trends_to_show.iterrows():
             status = str(row.get("Search Status", "")).strip()
@@ -5195,8 +5142,8 @@ with tab_trends:
         # ---- 2) Top 5 Trends (full width, one card per row) ----
         st.markdown(f"### Top 5 {MARKET_NAME} Trends")
         st.caption(
-            "Each card says what good looks like. When the shelf is short, it also says what to do "
-            "and links the maker’s site. Open the dropdown only for the product names."
+            "Each card says what good looks like. When the shelf is short, it also says what to do, "
+            "links the vendor’s site, and opens the email. Open the dropdown only for the product names."
         )
         for i, (_, row) in enumerate(trends_to_show.iterrows()):
             rank_raw = pd.to_numeric(row.get("Rank", 0), errors="coerce")
@@ -5210,19 +5157,10 @@ with tab_trends:
             coverage = ranging_coverage(total, validation.get("status", ""))
             producer = suggest_action_producer(row, df)
             good_line = good_looks_like_line(coverage)
-            action_html = action_to_take_html(coverage, producer)
-            prompt_briefs.append({
-                "rank": rank or "-",
-                "trend": trend,
-                "description": description,
-                "creators": strength_chip_copy(row.get("Strength", ""))[1],
-                "search": search_chip_copy(validation.get("status", ""))[1],
-                "listed": coverage_chip_copy(coverage.get("label", ""), coverage.get("why", ""))[1],
-                "listed_n": int(coverage.get("count") or 0),
-                "keywords": ", ".join(parse_search_keywords(row)),
-                "good": good_line,
-                "action": action_to_take_text(coverage, producer),
-            })
+            mode = outreach_mode(coverage)
+            theme = outreach_theme(trend)
+            mailto_href = outreach_mailto(producer, theme, mode == "expand") if mode and producer else ""
+            action_html = action_to_take_html(coverage, producer, mailto_href)
 
             st.markdown(
                 clean_html(
@@ -5241,6 +5179,28 @@ with tab_trends:
                 ),
                 unsafe_allow_html=True,
             )
+            if mode and not producer:
+                choices = outreach_vendor_choices(row, df)
+                if choices:
+                    picked_name = st.selectbox(
+                        "Vendor",
+                        [c["name"] for c in choices],
+                        key=f"outreach-vendor-{selected_country_code}-{rank}",
+                    )
+                    chosen = next(c for c in choices if c["name"] == picked_name)
+                    email_link = _email_anchor(
+                        f"Email {chosen['name']}",
+                        outreach_mailto(chosen, theme, mode == "expand"),
+                    )
+                    st.markdown(
+                        clean_html(
+                            '<div style="margin:-6px 0 12px 0; font-size:14px; color:#0f3310;">'
+                            f"{email_link}</div>"
+                        ),
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.caption("No matching vendor on this list yet.")
             render_listed_products(
                 row,
                 assortment_df,
@@ -5355,46 +5315,6 @@ with tab_trends:
                 st.plotly_chart(fig_focus, use_container_width=True)
             else:
                 st.info("No content focus data.")
-
-        st.markdown(f"<div style='height:{SECTION_GAP}px;'></div>", unsafe_allow_html=True)
-
-        # ---- 6) Match candidate catalogue to trends (AI hand-off) ----
-        st.markdown(
-            clean_html(render_catalogue_header_and_steps(trends_to_show)),
-            unsafe_allow_html=True,
-        )
-
-        trend_prompt = build_trend_matching_prompt(prompt_briefs)
-        st.markdown(
-            """
-            <style>
-                div[data-testid="stCode"], div[data-testid="stCodeBlock"] {
-                    background-color: #ffffff !important;
-                    border: 1px solid #d6ba97 !important;
-                    border-top: none !important;
-                    border-radius: 0 0 16px 16px !important;
-                    margin-top: -14px !important;
-                }
-                div[data-testid="stCode"] pre, div[data-testid="stCodeBlock"] pre {
-                    background-color: transparent !important;
-                    font-size: 12px !important;
-                    line-height: 1.2 !important;
-                }
-                div[data-testid="stCode"] code, div[data-testid="stCodeBlock"] code {
-                    color: #0f3310 !important;
-                }
-            </style>
-            """,
-            unsafe_allow_html=True,
-        )
-        st.code(trend_prompt, language=None)
-
-        st.markdown(f"<div style='height:{16}px;'></div>", unsafe_allow_html=True)
-
-        st.markdown(
-            clean_html(render_catalogue_footer()),
-            unsafe_allow_html=True,
-        )
 
 # =========================================================
 # TAB 3: NEIGHBOURHOOD INSIGHTS
