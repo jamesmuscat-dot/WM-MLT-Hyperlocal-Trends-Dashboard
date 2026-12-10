@@ -428,7 +428,7 @@ TREND_CATEGORY_FALLBACKS = [
     (["sardine", "anchovy", "caviar", "sturgeon", "seafood", "fish"], "Seafood Producers"),
     (["laiki", "produce", "vegetable", "fruit"], "Fruits & Vegetables"),
     (["loukoumi", "snack"], "Local Snacks"),
-    (["halloumi", "dairy", "pendir", "qatiq", "kefir", "yogurt"], "Delicatessen"),
+    (["halloumi", "pendir", "qatiq", "kefir", "yogurt"], "Delicatessen"),
     (["vegan", "plant-based", "tofu"], "Fruits & Vegetables"),
 ]
 CATEGORY_PIE_COLORS = [
@@ -975,16 +975,45 @@ def ensure_creator_avatar(name_handle: str):
     return str(path)
 
 
+def _theme_has_needle(text: str, needle: str) -> bool:
+    """Match a theme word, not a fragment of the thing it is replacing.
+
+    A hyphen stays part of the word, so "dairy" does not match "dairy-free".
+    "dairy free" and "dairy alternative" are plant-based wording, not a deli theme.
+    """
+    n = needle.strip().lower()
+    if not n or not text:
+        return False
+    pattern = rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9-])"
+    for match in re.finditer(pattern, text):
+        if n == "dairy":
+            after = text[match.end(): match.end() + 18]
+            if re.match(r"[\s-]*(free|alternativ)", after):
+                continue
+        return True
+    return False
+
+
+def _find_trend_photo(filename: str):
+    exact = TREND_IMAGE_DIR / filename
+    if exact.exists():
+        return str(exact)
+    stem = Path(filename).stem
+    for ext in (".jpg", ".jpeg", ".png", ".webp"):
+        candidate = TREND_IMAGE_DIR / f"{stem}{ext}"
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
 def resolve_trend_image(image_value, trend_row=None):
     """Resolve a circular thumbnail for a trend card.
 
     Order: Image column (path or URL) → assets/trend_images filename →
     keyword match on trend name / Search Keywords → category tile → default.
+    A missing photo does not stop the search, so a plant-based card cannot
+    fall through to the deli tile just because its file was not deployed.
     """
-    def _existing(path):
-        p = Path(path) if path else None
-        return str(p) if p is not None and p.exists() else None
-
     text = str(image_value or "").strip()
     if text not in {"", "N/A", "nan", "None"}:
         if text.startswith("http://") or text.startswith("https://"):
@@ -994,14 +1023,11 @@ def resolve_trend_image(image_value, trend_row=None):
             TREND_IMAGE_DIR / text,
             TREND_IMAGE_DIR / Path(text).name,
         ):
-            found = _existing(candidate)
-            if found:
-                return found
-        stem = Path(text).stem
-        for ext in (".jpg", ".jpeg", ".png", ".webp"):
-            found = _existing(TREND_IMAGE_DIR / f"{stem}{ext}")
-            if found:
-                return found
+            if candidate.exists():
+                return str(candidate)
+        found = _find_trend_photo(Path(text).name)
+        if found:
+            return found
 
     haystack = ""
     if trend_row is not None:
@@ -1013,25 +1039,20 @@ def resolve_trend_image(image_value, trend_row=None):
         ).lower()
 
     for needles, filename in TREND_IMAGE_KEYWORDS:
-        if any(needle in haystack for needle in needles):
-            found = _existing(TREND_IMAGE_DIR / filename)
+        if any(_theme_has_needle(haystack, needle) for needle in needles):
+            found = _find_trend_photo(filename)
             if found:
                 return found
-            stem = Path(filename).stem
-            for ext in (".jpg", ".jpeg", ".png", ".webp"):
-                found = _existing(TREND_IMAGE_DIR / f"{stem}{ext}")
-                if found:
-                    return found
-            break
 
     for needles, category in TREND_CATEGORY_FALLBACKS:
-        if any(needle in haystack for needle in needles):
-            found = _existing(CATEGORY_TILES.get(category, DEFAULT_TILE))
-            if found:
-                return found
+        if any(_theme_has_needle(haystack, needle) for needle in needles):
+            tile = Path(CATEGORY_TILES.get(category, DEFAULT_TILE))
+            if tile.exists():
+                return str(tile)
             break
 
-    return _existing(DEFAULT_TILE)
+    default = Path(DEFAULT_TILE)
+    return str(default) if default.exists() else None
 
 
 def primary_platform(platform: str) -> str:
@@ -1192,6 +1213,80 @@ def coverage_chip_style(label: str) -> str:
     if s == "covered as a set":
         return "background:#d1f694;color:#0f3310;"
     return "background:#f6f0e9;color:#0f3310;"
+
+
+def trend_chip_html(eyebrow: str, value: str, tooltip: str, style: str) -> str:
+    """A chip that names what it measures. The bold line is a full answer,
+    so a reader does not have to decode a one-word status or a caption above."""
+    return (
+        f'<div title="{html.escape(tooltip, quote=True)}" style="'
+        "display:inline-flex; flex-direction:column; justify-content:center; gap:1px; "
+        "padding:5px 12px 6px; border-radius:12px; line-height:1.2; max-width:240px; "
+        f'{style}">'
+        '<span style="font-size:10px; font-weight:700; letter-spacing:0.04em; '
+        'text-transform:uppercase; opacity:0.72;">'
+        f"{html.escape(eyebrow)}</span>"
+        '<span style="font-size:13px; font-weight:800;">'
+        f"{html.escape(value)}</span></div>"
+    )
+
+
+def strength_chip_copy(strength: str) -> tuple[str, str, str]:
+    label = strength_score_label(strength).lower()
+    if label == "strong":
+        value = "Talked about a lot"
+    elif label == "medium-strong":
+        value = "Talked about often"
+    elif label == "medium":
+        value = "Some coverage"
+    else:
+        value = "Unclear"
+    tip = (
+        "How much local creators and the food press already cover this theme. "
+        "This is not a count of what customers type into the Wolt Market app."
+    )
+    return "Creators & press", value, tip
+
+
+def search_chip_copy(status: str) -> tuple[str, str, str]:
+    s = str(status).strip().lower()
+    if s == "validated":
+        value = "Customers search this"
+        tip = (
+            f"At least {SEARCH_VALIDATED_MIN:,} matching searches in the Wolt Market app "
+            "in the last 90 days."
+        )
+    elif s == "weak signal":
+        value = "Only some searches"
+        tip = (
+            f"{SEARCH_WEAK_MIN}–{SEARCH_VALIDATED_MIN - 1} matching searches in the last "
+            "90 days. People look for it, but it is not a habit yet."
+        )
+    elif s == "not in search":
+        value = "Not a search habit"
+        tip = f"Fewer than {SEARCH_WEAK_MIN} matching searches in the last 90 days."
+    else:
+        value = "No search data yet"
+        tip = "No in-app search extract is attached to this trend yet."
+    return "In the Wolt app", value, tip
+
+
+def coverage_chip_copy(label: str, why: str = "") -> tuple[str, str, str]:
+    key = str(label).strip().lower()
+    values = {
+        "covered as a set": "Already listed as a set",
+        "building": "Started, not a set yet",
+        "thin range": "Only a token listed",
+        "token listing": "Only a token listed",
+        "ranging gap": "Searched, nothing listed",
+        "no listed skus": "Nothing listed yet",
+    }
+    value = values.get(key, str(label).strip() or "Not scored")
+    tip = (why or "").strip() or (
+        "Hyperlocal and niche SKUs only. A set is about 8–15 similar items a customer "
+        "can choose from. National and international factory brands are not counted."
+    )
+    return "Listed range", value, tip
 
 
 def ranging_coverage(sku_count: int, search_status: str) -> dict:
@@ -3133,31 +3228,30 @@ def render_trend_card(
             ">
         """
     strength_style = strength_chip_style(strength)
+    strength_eyebrow, strength_value, strength_tip = strength_chip_copy(strength)
+    strength_html = trend_chip_html(strength_eyebrow, strength_value, strength_tip, strength_style)
     validation_html = ""
     if validation:
-        validation_html = f"""
-                <div style="
-                    display:inline-block;
-                    padding:6px 14px;
-                    border-radius:999px;
-                    font-size:14px;
-                    font-weight:700;
-                    {validation_chip_style(validation)}
-                ">{html.escape(display_value(validation))}</div>
-        """
+        search_eyebrow, search_value, search_tip = search_chip_copy(validation)
+        validation_html = trend_chip_html(
+            search_eyebrow,
+            search_value,
+            search_tip,
+            validation_chip_style(validation),
+        )
     search_html = ""
     coverage_html = ""
     if coverage and coverage.get("label"):
-        coverage_html = f"""
-                <div style="
-                    display:inline-block;
-                    padding:6px 14px;
-                    border-radius:999px;
-                    font-size:14px;
-                    font-weight:700;
-                    {coverage_chip_style(coverage.get("label", ""))}
-                ">{html.escape(display_value(coverage.get("label", "")))}</div>
-        """
+        range_eyebrow, range_value, range_tip = coverage_chip_copy(
+            coverage.get("label", ""),
+            coverage.get("why", ""),
+        )
+        coverage_html = trend_chip_html(
+            range_eyebrow,
+            range_value,
+            range_tip,
+            coverage_chip_style(coverage.get("label", "")),
+        )
     if search_message:
         search_html = f"""
             <div style="margin-top:10px; font-size:13px; line-height:1.5; color:#0f3310; background:#f6f0e9; border:1px solid #d6ba97; border-radius:10px; padding:8px 12px;">
@@ -3192,18 +3286,11 @@ def render_trend_card(
         ">{int(rank)}</div>
         {image_html}
         <div style="flex:1; min-width:0;">
-            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-                <div style="font-size:24px; font-weight:800; color:#0f3310;">
-                    {html.escape(display_value(trend))}
-                </div>
-                <div style="
-                    display:inline-block;
-                    padding:6px 14px;
-                    border-radius:999px;
-                    font-size:14px;
-                    font-weight:700;
-                    {strength_style}
-                ">{html.escape(display_value(strength))}</div>
+            <div style="font-size:22px; font-weight:800; color:#0f3310; line-height:1.25;">
+                {html.escape(display_value(trend))}
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;">
+                {strength_html}
                 {validation_html}
                 {coverage_html}
             </div>
@@ -4919,21 +5006,20 @@ with tab_trends:
         # ---- 1) Top Trend Strength + Emerging Trends + Search-validated ----
         strength_col1, strength_col2, strength_col3 = st.columns(3)
         with strength_col1:
-            st.markdown(clean_html(top_metric_card("Top Trend Strength", top_strength, top_trend_label, icon=ICON_TRENDING_UP, icon_bg="#d1f694", icon_color="#0f3310", value_color="#0f3310", card_bg="#ffffff")), unsafe_allow_html=True)
+            st.markdown(clean_html(top_metric_card("Top creator signal", top_strength, top_trend_label, icon=ICON_TRENDING_UP, icon_bg="#d1f694", icon_color="#0f3310", value_color="#0f3310", card_bg="#ffffff")), unsafe_allow_html=True)
         with strength_col2:
             st.markdown(clean_html(top_metric_card("Emerging Trends", emerging_count, f"Key {MARKET_NAME} themes identified", icon=ICON_LIGHTBULB, icon_bg="#d1f694", icon_color="#0f3310", card_bg="#ffffff")), unsafe_allow_html=True)
         with strength_col3:
-            st.markdown(clean_html(top_metric_card("Search-validated", search_metric_value, "Creator trends with 200+ matching app searches", icon=ICON_SEARCH, icon_bg="#d1f694", icon_color="#0f3310", card_bg="#ffffff")), unsafe_allow_html=True)
+            st.markdown(clean_html(top_metric_card("Searched in the app", search_metric_value, "Trends with 200+ matching searches in 90 days", icon=ICON_SEARCH, icon_bg="#d1f694", icon_color="#0f3310", card_bg="#ffffff")), unsafe_allow_html=True)
 
         st.markdown(f"<div style='height:{SECTION_GAP}px;'></div>", unsafe_allow_html=True)
 
         # ---- 2) Top 5 Trends (full width, one card per row) ----
         st.markdown(f"### Top 5 {MARKET_NAME} Trends")
         st.caption(
-            "Three chips: creator/press strength; in-app search (Validated = 200+ searches); "
-            "and range coverage — whether listed SKUs are a gap, a token, or a set a customer can choose from. "
-            "Good on a validated theme is typically 8–15 similar SKUs, not one line. "
-            "Open the dropdown for the names (GTIN and product)."
+            "Each card has three chips, and each chip names what it is measuring: "
+            "creators and press, searches in the Wolt app, and what is already listed. "
+            "Open a card’s dropdown for the product names."
         )
         for i, (_, row) in enumerate(trends_to_show.iterrows()):
             rank_raw = pd.to_numeric(row.get("Rank", 0), errors="coerce")
