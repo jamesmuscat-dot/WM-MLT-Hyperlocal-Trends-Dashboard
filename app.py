@@ -3259,6 +3259,7 @@ def render_trend_card(
             </div>
         """
     return f"""
+    <!-- trend-chips-v2 -->
     <div style="
         display:flex;
         gap:14px;
