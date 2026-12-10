@@ -1471,12 +1471,20 @@ def good_looks_like_line(coverage: dict) -> str:
     return "A set of about 8–15 similar SKUs, once customers are searching for it."
 
 
-def action_to_take_html(coverage: dict, producer) -> str:
+def _action_who(producer, as_html: bool) -> str:
+    if not producer:
+        return "a named local maker"
+    if as_html:
+        return _producer_anchor(producer)
+    return f"{producer['name']} ({producer['url']})"
+
+
+def action_to_take_line(coverage: dict, producer, as_html: bool = False) -> str:
     """Empty when the shelf is already a set. Otherwise one line, with the maker's site in it."""
     label = str(coverage.get("label", ""))
     if label == "Covered as a set":
         return ""
-    who = _producer_anchor(producer) if producer else "a named local maker"
+    who = _action_who(producer, as_html)
     if label == "Ranging gap":
         return f"Ask {who} for that set."
     if label == "Thin range":
@@ -1486,6 +1494,14 @@ def action_to_take_html(coverage: dict, producer) -> str:
     if label == "Token listing":
         return f"Keep the short list until search grows. {who} is who to call if it does."
     return f"Leave it until search picks up. {who} is who to call if it does."
+
+
+def action_to_take_html(coverage: dict, producer) -> str:
+    return action_to_take_line(coverage, producer, as_html=True)
+
+
+def action_to_take_text(coverage: dict, producer) -> str:
+    return action_to_take_line(coverage, producer, as_html=False)
 
 
 def date_search_message(message: str) -> str:
@@ -1719,40 +1735,46 @@ def render_creator_table_html(df: pd.DataFrame) -> str:
     """
 
 
-def build_trend_matching_prompt(trends_df: pd.DataFrame) -> str:
-    """Build a ready-to-paste prompt for Claude/ChatGPT that lists whatever
-    trends are currently loaded (from local_market_trends.csv), so the
-    prompt text automatically updates if that file changes.
-    """
+def build_trend_matching_prompt(briefs: list) -> str:
+    """Ready-to-paste prompt. Uses the same words as the trend cards."""
     lines = [
-        "You are helping a Wolt Market category manager decide which "
-        f"candidate products to prioritise for dark-store listings in {MARKET_NAME}.",
+        "You are helping a Wolt Market category manager decide what to list from a catalogue they will upload.",
+        f"The market is {MARKET_NAME}.",
         "",
-        f"Here are the current emerging {MARKET_NAME} food & drink trends "
-        "identified from local creator and social signals:",
+        "Use the scores below as given. Do not invent search counts, ratings, emails, or follower counts.",
+        "Creator and press coverage is separate from what customers typed in the Wolt Market app.",
+        f"Search is in-app search for the 90 days to {SEARCH_AS_OF}.",
+        "Listed counts are hyperlocal and niche SKUs only. National and international factory brands do not count, even if a keyword names one.",
+        "What good looks like is a set of about 8–15 similar SKUs a customer can choose from.",
+        "Figures inside a trend description are background only. Do not treat them as verified, and do not add new ones.",
+        "",
+        f"Current {MARKET_NAME} trends:",
         "",
     ]
-    for _, row in trends_df.iterrows():
-        rank_raw = pd.to_numeric(row.get("Rank", 0), errors="coerce")
-        rank = int(rank_raw) if pd.notna(rank_raw) else "-"
-        trend = display_value(row.get("Trend", ""))
-        strength = strength_score_label(row.get("Strength", ""))
-        desc = display_value(row.get("Description", ""))
-        search_status = display_value(row.get("Search Status", ""))
-        label = f"{rank}. {trend} (Strength: {strength}"
-        if search_status not in {"", "N/A", "—", "-"}:
-            label += f", App search: {search_status}"
-        label += f") — {desc}"
-        lines.append(label)
-
+    if not briefs:
+        lines.append("No trends are loaded for this market.")
+        lines.append("")
+    for brief in briefs:
+        lines.append(f"{brief['rank']}. {brief['trend']}")
+        lines.append(f"Creators & press: {brief['creators']}")
+        lines.append(f"In the Wolt app: {brief['search']}")
+        lines.append(f"Listed range: {brief['listed']} ({brief['listed_n']} similar SKUs)")
+        if brief.get("keywords"):
+            lines.append(f"Match keywords: {brief['keywords']}")
+        lines.append(f"What good looks like: {brief['good']}")
+        lines.append(f"What to do: {brief.get('action') or 'Already a set. No outreach.'}")
+        description = str(brief.get("description") or "").strip()
+        if description and description not in {"N/A", "—", "-"}:
+            lines.append(f"Context: {description}")
+        lines.append("")
     lines += [
-        "",
-        "I will upload a candidate catalogue (CSV or Excel) of potential products or producers.",
-        "For each candidate in the catalogue, please:",
-        "1. Score how well it matches each trend above, from 0 to 100.",
-        "2. Identify the single best-matching trend for each candidate.",
-        "3. Give a one-sentence rationale for that match.",
-        "4. Return a ranked shortlist of the strongest overall matches, sorted by match score.",
+        "I will upload a candidate catalogue (CSV or Excel) in this same chat.",
+        "For each trend, in the same order:",
+        "1. If it says the shelf is already a set, answer No action, unless the catalogue has a named local maker that set is clearly missing. Do not recommend more supermarket brands.",
+        "2. If it names a maker to ask, list only the catalogue rows that belong in that set. Give the product name and the maker when the file has them, and one sentence on why they fit.",
+        "3. If it says leave it until search picks up, answer Leave it. Do not recommend ranging it now.",
+        "4. If nothing in the catalogue fits, answer Nothing in this catalogue.",
+        "Do not score every row from 0 to 100. Return one short block per trend that the category manager can act on and then move on.",
     ]
     return "\n".join(lines)
 
@@ -1770,7 +1792,7 @@ def render_catalogue_header_and_steps(trends_df: pd.DataFrame) -> str:
             <div style="color:#0f3310;">{ICON_LINK}</div>
         </div>
         <div style="font-size:14px; color:#0f3310; margin-top:4px; margin-bottom:16px;">
-            Use AI to match your candidate products to the latest food &amp; drink trends and get a ranked shortlist.
+            Paste this prompt, then upload your catalogue in the same chat. It already says what good looks like and what to do.
         </div>
 
         <div style="
@@ -1782,7 +1804,7 @@ def render_catalogue_header_and_steps(trends_df: pd.DataFrame) -> str:
                 <div style="{step_icon_wrap}">{ICON_FILE_TEXT}</div>
                 <div style="min-width:0;">
                     <div style="font-weight:700; color:#0f3310; font-size:14px;">1. Copy the prompt</div>
-                    <div style="font-size:12px; color:#0f3310; margin-top:2px;">We've prepared a detailed prompt with the latest trend insights.</div>
+                    <div style="font-size:12px; color:#0f3310; margin-top:2px;">It uses the same wording as the cards above.</div>
                 </div>
             </div>
             <div style="color:#d6ba97; font-size:20px; padding:0 6px;">→</div>
@@ -1798,7 +1820,7 @@ def render_catalogue_header_and_steps(trends_df: pd.DataFrame) -> str:
                 <div style="{step_icon_wrap}">{ICON_CLOUD_UPLOAD}</div>
                 <div style="min-width:0;">
                     <div style="font-weight:700; color:#0f3310; font-size:14px;">3. Upload your catalogue</div>
-                    <div style="font-size:12px; color:#0f3310; margin-top:2px;">Upload your candidate catalogue (CSV or Excel) and get results.</div>
+                    <div style="font-size:12px; color:#0f3310; margin-top:2px;">Upload the file in that same chat. No extra instructions.</div>
                 </div>
             </div>
         </div>
@@ -1848,7 +1870,7 @@ def render_catalogue_footer() -> str:
     return f"""
     <div>
         <div style="background:#d1f694; border:1px solid #d6ba97; border-radius:16px; padding:16px 20px; text-align:center; margin-bottom:14px;">
-            <div style="font-weight:700; color:#0f3310; font-size:15px;">Ready to get your ranked shortlist?</div>
+            <div style="font-weight:700; color:#0f3310; font-size:15px;">Ready to check your catalogue?</div>
             <div style="font-size:13px; color:#0f3310; margin-top:2px;">Choose your preferred AI assistant to continue.</div>
         </div>
 
@@ -5134,6 +5156,7 @@ with tab_trends:
                 trends_df["Image"] = ""
 
         trends_to_show = trends_df.head(5).copy() if not trends_df.empty else trends_df.copy()
+        prompt_briefs = []
         trend_validations = []
         for _, row in trends_to_show.iterrows():
             status = str(row.get("Search Status", "")).strip()
@@ -5188,6 +5211,18 @@ with tab_trends:
             producer = suggest_action_producer(row, df)
             good_line = good_looks_like_line(coverage)
             action_html = action_to_take_html(coverage, producer)
+            prompt_briefs.append({
+                "rank": rank or "-",
+                "trend": trend,
+                "description": description,
+                "creators": strength_chip_copy(row.get("Strength", ""))[1],
+                "search": search_chip_copy(validation.get("status", ""))[1],
+                "listed": coverage_chip_copy(coverage.get("label", ""), coverage.get("why", ""))[1],
+                "listed_n": int(coverage.get("count") or 0),
+                "keywords": ", ".join(parse_search_keywords(row)),
+                "good": good_line,
+                "action": action_to_take_text(coverage, producer),
+            })
 
             st.markdown(
                 clean_html(
@@ -5329,7 +5364,7 @@ with tab_trends:
             unsafe_allow_html=True,
         )
 
-        trend_prompt = build_trend_matching_prompt(trends_to_show)
+        trend_prompt = build_trend_matching_prompt(prompt_briefs)
         st.markdown(
             """
             <style>
